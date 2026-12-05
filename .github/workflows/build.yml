@@ -1,0 +1,211 @@
+name: build
+
+# Builds the MediaHub client (Windows + Android) from the private source repository.
+# It runs here because public repositories get GitHub Actions minutes for free.
+#
+# Run it from the Actions tab (Run workflow):
+#   - publish off: builds only; the files are attached to the run as artifacts.
+#   - publish on + version (e.g. 1.0.0): also creates release v<version> here and updates the
+#     download page (GitHub Pages of this repository).
+#
+# Settings of this repository (Settings → Secrets and variables → Actions):
+#   secret   SOURCE_REPO_TOKEN  fine-grained token, read-only "Contents" on PedramDev/MediaHub
+#   variable API_BASE_URL       backend address baked into the app, e.g. https://api.example.com
+#   secrets  ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD
+#            (optional until the first public release; without them the APK is debug-signed and
+#             later versions cannot be installed over it)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or commit of PedramDev/MediaHub to build
+        default: main
+        required: true
+      publish:
+        description: Publish a release and update the download page
+        type: boolean
+        default: false
+      version:
+        description: Version to publish, e.g. 1.0.0 (needed when publishing)
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build
+  cancel-in-progress: false
+
+env:
+  FLUTTER_VERSION: '3.50.1'
+  VERSION: ${{ inputs.publish && inputs.version || '0.0.0' }}
+
+defaults:
+  run:
+    working-directory: src/client
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Validate inputs
+        working-directory: .
+        run: |
+          if [ "${{ inputs.publish }}" = "true" ] && ! [[ "${{ inputs.version }}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Publishing needs a version like 1.0.0"; exit 1
+          fi
+      - uses: actions/checkout@v5
+        with:
+          repository: PedramDev/MediaHub
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.SOURCE_REPO_TOKEN }}
+          persist-credentials: false
+          path: src
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+      - run: flutter pub get
+      - run: flutter analyze
+      - run: flutter test
+
+  windows:
+    needs: check
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: PedramDev/MediaHub
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.SOURCE_REPO_TOKEN }}
+          persist-credentials: false
+          path: src
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+      - name: Build
+        shell: pwsh
+        run: |
+          $version = $env:VERSION
+          flutter build windows --release --build-name $version --build-number ${{ github.run_number }} `
+            --dart-define=API_BASE_URL=${{ vars.API_BASE_URL }} --dart-define=APP_VERSION=$version
+          $out = 'build\windows\x64\runner\Release'
+          if (-not (Test-Path "$out\libmpv-2.dll")) { throw 'The player engine (libmpv-2.dll) is missing from the build' }
+          # The app must start.
+          $p = Start-Process "$out\mediahub.exe" -PassThru
+          Start-Sleep 15
+          if ($p.HasExited) { throw "The app exited at startup with code $($p.ExitCode)" }
+          Stop-Process $p -Force
+          Compress-Archive -Path "$out\*" -DestinationPath "MediaHub-$version-windows-x64.zip"
+          "{0:N1} MB" -f ((Get-Item "MediaHub-$version-windows-x64.zip").Length / 1MB)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: src/client/MediaHub-*-windows-x64.zip
+
+  android:
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: PedramDev/MediaHub
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.SOURCE_REPO_TOKEN }}
+          persist-credentials: false
+          path: src
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+      - name: Signing key
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        if: env.KEYSTORE != ''
+        run: |
+          echo "$KEYSTORE" | base64 -d > android/app/release.jks
+          cat > android/key.properties <<EOF
+          storeFile=release.jks
+          storePassword=${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          keyAlias=${{ secrets.ANDROID_KEY_ALIAS }}
+          keyPassword=${{ secrets.ANDROID_KEY_PASSWORD }}
+          EOF
+      - name: Build
+        run: |
+          version="$VERSION"
+          args=(--release --build-name "$version" --build-number ${{ github.run_number }}
+                --dart-define=API_BASE_URL=${{ vars.API_BASE_URL }} --dart-define=APP_VERSION="$version")
+          out=build/app/outputs/flutter-apk
+
+          # One small APK per phone type (the download page picks the right one) ...
+          flutter build apk --split-per-abi "${args[@]}"
+          mv $out/app-arm64-v8a-release.apk   "MediaHub-$version-android-arm64.apk"
+          mv $out/app-armeabi-v7a-release.apk "MediaHub-$version-android-armv7.apk"
+          mv $out/app-x86_64-release.apk      "MediaHub-$version-android-x86_64.apk"
+
+          # ... plus one that runs everywhere, for anyone unsure.
+          flutter build apk "${args[@]}"
+          mv $out/app-release.apk "MediaHub-$version-android-universal.apk"
+          ls -la MediaHub-*.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android
+          path: src/client/MediaHub-*.apk
+
+  release:
+    if: inputs.publish
+    needs: [windows, android]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pages: write
+    defaults:
+      run:
+        working-directory: .
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: site
+      - uses: actions/checkout@v5
+        with:
+          repository: PedramDev/MediaHub
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.SOURCE_REPO_TOKEN }}
+          persist-credentials: false
+          sparse-checkout: download-page
+          path: src
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish release
+        run: |
+          gh release create "v$VERSION" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "MediaHub $VERSION" \
+            --notes "برای دریافت نسخهٔ مناسب دستگاه خود از صفحهٔ دانلود استفاده کنید: https://pedramdev.github.io/MediaHub-Releases/"
+      - name: Update the download page
+        working-directory: site
+        run: |
+          cp -r ../src/download-page/. .
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git diff --cached --quiet || { git commit -m "Download page for v$VERSION"; git push; }
+          # Turn on GitHub Pages the first time; already on is fine.
+          gh api -X POST "repos/$GITHUB_REPOSITORY/pages" -f "source[branch]=main" -f "source[path]=/" >/dev/null 2>&1 || true
