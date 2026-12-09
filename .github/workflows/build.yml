@@ -6,14 +6,18 @@ name: build
 # Run it from the Actions tab (Run workflow):
 #   - publish off: builds only; the files are attached to the run as artifacts.
 #   - publish on + version (e.g. 1.0.0): also creates release v<version> here and updates the
-#     download page (GitHub Pages of this repository).
+#     download page (GitHub Pages of this repository). Safe to run again for the same version:
+#     the files of the existing release are replaced.
 #
 # Settings of this repository (Settings → Secrets and variables → Actions):
 #   secret   SOURCE_REPO_TOKEN  fine-grained token, read-only "Contents" on PedramDev/MediaHub
 #   variable API_BASE_URL       backend address baked into the app, e.g. https://api.example.com
+#                               (required, and must be https://, to publish)
 #   secrets  ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD
-#            (optional until the first public release; without them the APK is debug-signed and
-#             later versions cannot be installed over it)
+#            (required to publish: a debug-signed APK changes its key on every build, so a later
+#             version could never be installed over an earlier one)
+# One-time: Settings → Pages → Deploy from a branch → main / (root). The workflow cannot turn
+# Pages on itself (that needs an admin token); it warns when Pages is off.
 
 on:
   workflow_dispatch:
@@ -40,6 +44,7 @@ concurrency:
 env:
   FLUTTER_VERSION: '3.50.1'
   VERSION: ${{ inputs.publish && inputs.version || '0.0.0' }}
+  API_BASE_URL: ${{ vars.API_BASE_URL }}
 
 defaults:
   run:
@@ -49,13 +54,33 @@ jobs:
   check:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    outputs:
+      source_sha: ${{ steps.source.outputs.sha }}
     steps:
-      - name: Validate inputs
+      - name: Validate inputs and settings
         working-directory: .
+        env:
+          PUBLISH: ${{ inputs.publish }}
+          VERSION_INPUT: ${{ inputs.version }}
+          HAS_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+          HAS_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD != '' }}
+          HAS_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS != '' }}
+          HAS_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD != '' }}
         run: |
-          if [ "${{ inputs.publish }}" = "true" ] && ! [[ "${{ inputs.version }}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::Publishing needs a version like 1.0.0"; exit 1
+          errors=0
+          fail() { echo "::error::$1"; errors=$((errors + 1)); }
+          if [ "$PUBLISH" = "true" ]; then
+            [[ "$VERSION_INPUT" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "Publishing needs a version like 1.0.0"
+            [[ "$API_BASE_URL" =~ ^https://[^[:space:]]+$ ]] || \
+              fail "Set the API_BASE_URL variable to the backend's https:// address before publishing (Settings → Secrets and variables → Actions → Variables). Without it every installed app would try localhost."
+            if [ "$HAS_KEYSTORE" != "true" ] || [ "$HAS_KEYSTORE_PASSWORD" != "true" ] ||
+               [ "$HAS_KEY_ALIAS" != "true" ] || [ "$HAS_KEY_PASSWORD" != "true" ]; then
+              fail "Android signing secrets are missing (ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD). A debug-signed release could never be updated."
+            fi
+          elif [ -z "$API_BASE_URL" ]; then
+            echo "::warning::API_BASE_URL is not set: this test build talks to http://localhost:5000."
           fi
+          [ "$errors" -eq 0 ]
       - uses: actions/checkout@v5
         with:
           repository: PedramDev/MediaHub
@@ -63,7 +88,11 @@ jobs:
           token: ${{ secrets.SOURCE_REPO_TOKEN }}
           persist-credentials: false
           path: src
-      - uses: subosito/flutter-action@v2
+      - name: Source commit
+        id: source
+        working-directory: src
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: stable
@@ -77,24 +106,27 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
+      # Same commit as the check job, even if the branch moved meanwhile.
       - uses: actions/checkout@v5
         with:
           repository: PedramDev/MediaHub
-          ref: ${{ inputs.ref }}
+          ref: ${{ needs.check.outputs.source_sha }}
           token: ${{ secrets.SOURCE_REPO_TOKEN }}
           persist-credentials: false
           path: src
-      - uses: subosito/flutter-action@v2
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: stable
           cache: true
       - name: Build
         shell: pwsh
+        env:
+          BUILD_NUMBER: ${{ github.run_number }}
         run: |
           $version = $env:VERSION
-          flutter build windows --release --build-name $version --build-number ${{ github.run_number }} `
-            --dart-define=API_BASE_URL=${{ vars.API_BASE_URL }} --dart-define=APP_VERSION=$version
+          flutter build windows --release --build-name $version --build-number $env:BUILD_NUMBER `
+            "--dart-define=API_BASE_URL=$env:API_BASE_URL" "--dart-define=APP_VERSION=$version"
           $out = 'build\windows\x64\runner\Release'
           if (-not (Test-Path "$out\libmpv-2.dll")) { throw 'The player engine (libmpv-2.dll) is missing from the build' }
           # The app must start.
@@ -117,7 +149,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           repository: PedramDev/MediaHub
-          ref: ${{ inputs.ref }}
+          ref: ${{ needs.check.outputs.source_sha }}
           token: ${{ secrets.SOURCE_REPO_TOKEN }}
           persist-credentials: false
           path: src
@@ -125,7 +157,7 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - uses: subosito/flutter-action@v2
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: stable
@@ -133,20 +165,24 @@ jobs:
       - name: Signing key
         env:
           KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         if: env.KEYSTORE != ''
         run: |
-          echo "$KEYSTORE" | base64 -d > android/app/release.jks
-          cat > android/key.properties <<EOF
-          storeFile=release.jks
-          storePassword=${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          keyAlias=${{ secrets.ANDROID_KEY_ALIAS }}
-          keyPassword=${{ secrets.ANDROID_KEY_PASSWORD }}
-          EOF
+          printf '%s' "$KEYSTORE" | base64 -d > android/app/release.jks
+          # Values go through printf arguments, never through the script text, so $ ` " stay as they are.
+          # key.properties is a Java properties file, where a backslash must be doubled.
+          esc() { local bs='\'; printf '%s' "${1//"$bs"/"$bs$bs"}"; }
+          printf 'storeFile=release.jks\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n' \
+            "$(esc "$STORE_PASSWORD")" "$(esc "$KEY_ALIAS")" "$(esc "$KEY_PASSWORD")" > android/key.properties
       - name: Build
+        env:
+          BUILD_NUMBER: ${{ github.run_number }}
         run: |
           version="$VERSION"
-          args=(--release --build-name "$version" --build-number ${{ github.run_number }}
-                --dart-define=API_BASE_URL=${{ vars.API_BASE_URL }} --dart-define=APP_VERSION="$version")
+          args=(--release --build-name "$version" --build-number "$BUILD_NUMBER"
+                "--dart-define=API_BASE_URL=$API_BASE_URL" "--dart-define=APP_VERSION=$version")
           out=build/app/outputs/flutter-apk
 
           # One small APK per phone type (the download page picks the right one) ...
@@ -166,17 +202,19 @@ jobs:
 
   release:
     if: inputs.publish
-    needs: [windows, android]
+    needs: [check, windows, android]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: write
-      pages: write
+      pages: read
     defaults:
       run:
         working-directory: .
     env:
       GH_TOKEN: ${{ github.token }}
+      SOURCE_SHA: ${{ needs.check.outputs.source_sha }}
+      PAGE_URL: https://pedramdev.github.io/MediaHub-Releases/
     steps:
       - uses: actions/checkout@v5
         with:
@@ -184,7 +222,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           repository: PedramDev/MediaHub
-          ref: ${{ inputs.ref }}
+          ref: ${{ needs.check.outputs.source_sha }}
           token: ${{ secrets.SOURCE_REPO_TOKEN }}
           persist-credentials: false
           sparse-checkout: download-page
@@ -195,17 +233,41 @@ jobs:
           merge-multiple: true
       - name: Publish release
         run: |
-          gh release create "v$VERSION" dist/* \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "MediaHub $VERSION" \
-            --notes "برای دریافت نسخهٔ مناسب دستگاه خود از صفحهٔ دانلود استفاده کنید: https://pedramdev.github.io/MediaHub-Releases/"
+          tag="v$VERSION"
+          notes="$(printf 'برای دریافت نسخهٔ مناسب دستگاه خود از صفحهٔ دانلود استفاده کنید: %s\n\nSource: PedramDev/MediaHub@%s' "$PAGE_URL" "$SOURCE_SHA")"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            # Running again for the same version (e.g. after a failed upload): replace the files.
+            gh release upload "$tag" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --title "MediaHub $VERSION" --notes "$notes"
+          else
+            # A draft stays invisible until every file is uploaded.
+            gh release create "$tag" dist/* --repo "$GITHUB_REPOSITORY" --draft \
+              --title "MediaHub $VERSION" --notes "$notes"
+          fi
+          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+
+          # latest.json next to the download page, so visitors do not need GitHub's rate-limited API.
+          # Same shape as the API's "latest release" answer, which the page also understands.
+          gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json publishedAt,url,assets |
+            jq --arg repo "$GITHUB_REPOSITORY" --arg tag "$tag" --arg version "$VERSION" --arg sha "$SOURCE_SHA" '{
+              tag_name: $tag, version: $version, published_at: .publishedAt, html_url: .url, source_commit: $sha,
+              assets: [.assets[] | {name, size,
+                browser_download_url: "https://github.com/\($repo)/releases/download/\($tag)/\(.name | @uri)"}]
+            }' > latest.json
+          cat latest.json
       - name: Update the download page
         working-directory: site
         run: |
           cp -r ../src/download-page/. .
+          cp ../latest.json latest.json
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A
           git diff --cached --quiet || { git commit -m "Download page for v$VERSION"; git push; }
-          # Turn on GitHub Pages the first time; already on is fine.
-          gh api -X POST "repos/$GITHUB_REPOSITORY/pages" -f "source[branch]=main" -f "source[path]=/" >/dev/null 2>&1 || true
+      - name: Check GitHub Pages
+        run: |
+          if gh api "repos/$GITHUB_REPOSITORY/pages" --jq '.html_url' 2>/dev/null; then
+            echo "GitHub Pages is on."
+          else
+            echo "::warning title=GitHub Pages is off::The download page and invite links ($PAGE_URL) do not work until Pages is turned on once: Settings → Pages → Build and deployment → Deploy from a branch → main / (root) → Save."
+          fi

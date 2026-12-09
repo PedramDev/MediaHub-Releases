@@ -1,0 +1,101 @@
+name: test
+
+# Tests of the private source repository (PedramDev/MediaHub): backend build + end-to-end smoke
+# test against PostgreSQL, the backend Docker image, and client analyze + unit tests.
+# It runs here because public repositories get GitHub Actions minutes for free (the private
+# repository's own workflows are blocked by billing). Run it from the Actions tab before a release
+# or after backend changes. Uses the same SOURCE_REPO_TOKEN secret as the build workflow.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or commit of PedramDev/MediaHub to test
+        default: main
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test
+  cancel-in-progress: true
+
+env:
+  FLUTTER_VERSION: '3.50.1'
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd pg_isready --health-interval 5s --health-timeout 3s --health-retries 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: PedramDev/MediaHub
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.SOURCE_REPO_TOKEN }}
+          persist-credentials: false
+          path: src
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.x'
+      - run: dotnet build src/backend -c Release
+      - name: Smoke test
+        shell: pwsh
+        working-directory: src
+        env:
+          ASPNETCORE_ENVIRONMENT: Development
+          ConnectionStrings__Default: Host=localhost;Database=mediahub_ci;Username=postgres;Password=postgres
+        run: |
+          $api = Start-Process dotnet -PassThru -RedirectStandardOutput api.log -RedirectStandardError api.err `
+            -ArgumentList 'run','--project','backend/src/MediaHub.Api','-c','Release','--no-build','--no-launch-profile','--urls','http://localhost:5080'
+          try { ./backend/tests/smoke.ps1 -Log api.log }
+          finally {
+            Stop-Process -Id $api.Id -Force
+            # Server log only (no source), to see why a check failed.
+            if ($LASTEXITCODE -ne 0) { Get-Content api.log, api.err -Tail 80 }
+          }
+
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: PedramDev/MediaHub
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.SOURCE_REPO_TOKEN }}
+          persist-credentials: false
+          path: src
+      - run: docker build src/backend
+
+  client:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: src/client
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: PedramDev/MediaHub
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.SOURCE_REPO_TOKEN }}
+          persist-credentials: false
+          path: src
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+      - run: flutter pub get
+      - run: flutter analyze
+      - run: flutter test
